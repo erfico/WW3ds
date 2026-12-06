@@ -25,6 +25,8 @@ jobs:
         run: |
           cd utilities/texture-converter
           mkdir -p build
+          # Correct upstream C++ tokenization of unnamed reference defaults.
+          sed -i 's/const TexConvOptions\&=/const TexConvOptions\& =/g' src/ww_texconv.h
           g++ -std=c++17 -O2 -pthread -static -Isrc mktexpack.cpp src/ww_texconv.cpp src/ww_texfit.cpp src/ww_texmap.cpp src/ww_texpack.cpp src/texture_support.cpp -o build/mktexpack.exe
       - uses: actions/setup-python@v5
         with:
