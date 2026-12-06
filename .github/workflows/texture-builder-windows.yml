@@ -1,0 +1,215 @@
+name: WW3ds Texture Builder for Windows
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/texture-builder-windows.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: raidspokemon7-hue/WW3ds
+          ref: 0e095ccae062587ceb6ad30d13f9c27f8abce0cf
+          persist-credentials: false
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: Compile official texture converter
+        shell: msys2 {0}
+        run: |
+          cd utilities/texture-converter
+          mkdir -p build
+          g++ -std=c++17 -O2 -pthread -static -Isrc mktexpack.cpp src/ww_texconv.cpp src/ww_texfit.cpp src/ww_texmap.cpp src/ww_texpack.cpp src/texture_support.cpp -o build/mktexpack.exe
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test native converter
+        working-directory: utilities/texture-converter
+        run: python -m unittest -v test_converter.py
+      - name: Create offline Windows wrapper
+        shell: pwsh
+        working-directory: utilities/texture-converter
+        run: |
+          @'
+          import argparse
+          import os
+          import shutil
+          import struct
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+          import tkinter as tk
+          from tkinter import filedialog, messagebox
+          import extract_textures
+
+          ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+          CONVERTER = ROOT / "mktexpack.exe"
+          if not CONVERTER.exists():
+              CONVERTER = ROOT / "build" / "mktexpack.exe"
+          GC_SIZE = 1459978240
+
+          def expand_ciso(source, target, limit=GC_SIZE):
+              with source.open("rb") as f:
+                  header = f.read(0x8000)
+                  if len(header) != 0x8000 or header[:4] != b"CISO":
+                      raise ValueError("CISO non valido")
+                  size = struct.unpack_from("<I", header, 4)[0]
+                  mapping = header[8:]
+                  if not size or size & (size - 1) or size > 64 * 1024 * 1024:
+                      raise ValueError("Dimensione blocchi CISO non valida")
+                  if any(x not in (0, 1) for x in mapping) or not any(mapping):
+                      raise ValueError("Mappa CISO non valida")
+                  if source.stat().st_size < 0x8000 + sum(mapping) * size:
+                      raise ValueError("CISO troncato")
+                  zero = bytes(min(size, 1024 * 1024))
+                  remaining = limit
+                  with target.open("xb") as out:
+                      for i, status in enumerate(mapping):
+                          if not remaining:
+                              break
+                          n = min(size, remaining)
+                          if status:
+                              block = f.read(size)
+                              if len(block) != size:
+                                  raise ValueError("Blocco CISO incompleto")
+                              out.write(block[:n])
+                          else:
+                              left = n
+                              while left:
+                                  k = min(left, len(zero))
+                                  out.write(zero[:k])
+                                  left -= k
+                          remaining -= n
+                          if i % 64 == 0:
+                              print("Espansione temporanea: %d%%" % (100 * (limit - remaining) // limit), flush=True)
+                      if remaining:
+                          raise ValueError("Mappa CISO troppo corta")
+              print("ISO temporanea pronta.", flush=True)
+
+          def pack(source, destination):
+              source = source.resolve()
+              destination = destination.resolve()
+              if destination.exists():
+                  raise FileExistsError("ww_texpack.bin esiste gia: scegli un'altra cartella")
+              if not CONVERTER.is_file():
+                  raise RuntimeError("Convertitore incorporato non trovato")
+              with tempfile.TemporaryDirectory(prefix="WW3ds-") as tmp:
+                  tmp = Path(tmp)
+                  with source.open("rb") as f:
+                      magic = f.read(4)
+                  iso = source
+                  if magic == b"CISO":
+                      if shutil.disk_usage(tmp).free < 3 * 1024**3:
+                          raise RuntimeError("Servono almeno 3 GB liberi nel disco temporaneo del PC")
+                      iso = tmp / "GZLE01.iso"
+                      expand_ciso(source, iso)
+                  raw = tmp / "texsrc.bin"
+                  result = tmp / "ww_texpack.bin"
+                  print("Estrazione texture dal gioco USA...", flush=True)
+                  old = sys.argv[:]
+                  try:
+                      sys.argv = ["extract_textures.py", str(iso), str(raw)]
+                      extract_textures.main()
+                  finally:
+                      sys.argv = old
+                  print("Conversione texture per New 3DS...", flush=True)
+                  subprocess.run([str(CONVERTER), str(raw), str(result), "--threads", str(min(4, os.cpu_count() or 2)), "--verify"], check=True)
+                  with result.open("rb") as f:
+                      magic, version, count, signature = struct.unpack("<4sIII", f.read(16))
+                  if magic != b"WWTP" or version != 2 or not count:
+                      raise RuntimeError("Pacchetto prodotto non valido")
+                  print("Texture:", count, "firma:", hex(signature), flush=True)
+                  partial = destination.with_name(destination.name + ".partial")
+                  if partial.exists():
+                      raise FileExistsError(str(partial))
+                  try:
+                      with result.open("rb") as src, partial.open("xb") as dst:
+                          shutil.copyfileobj(src, dst, 1024 * 1024)
+                      if destination.exists():
+                          raise FileExistsError(str(destination))
+                      partial.rename(destination)
+                  finally:
+                      partial.unlink(missing_ok=True)
+              print("COMPLETATO:", destination, flush=True)
+
+          def selftest():
+              with tempfile.TemporaryDirectory() as td:
+                  root = Path(td)
+                  src = root / "test.ciso"
+                  m = bytes([1,0,1]) + bytes(0x7ff8-3)
+                  src.write_bytes(b"CISO" + struct.pack("<I", 32) + m + b"A"*32 + b"B"*32)
+                  out = root / "test.iso"
+                  expand_ciso(src, out, 96)
+                  assert out.read_bytes() == b"A"*32 + bytes(32) + b"B"*32
+                  raw = root / "texsrc.bin"
+                  name = b"synthetic"
+                  rec = struct.pack("<4BHH2B2bHHIII",0,0,0,1,8,8,0,0,0,0,0,0,32,0,len(name))
+                  raw.write_bytes(b"WWTS"+struct.pack("<II",1,1)+rec+bytes([0xf0])*32+name)
+                  dest = root / "pack.bin"
+                  subprocess.run([str(CONVERTER),str(raw),str(dest),"--threads","1","--verify"], check=True)
+                  assert dest.read_bytes()[:4] == b"WWTP"
+              print("Self-test OK")
+
+          def main():
+              p = argparse.ArgumentParser()
+              p.add_argument("source", nargs="?", type=Path)
+              p.add_argument("--out", type=Path)
+              p.add_argument("--self-test", action="store_true")
+              a = p.parse_args()
+              if a.self_test:
+                  selftest()
+                  return
+              gui = None
+              try:
+                  source = a.source
+                  if source is None or a.out is None:
+                      gui = tk.Tk()
+                      gui.withdraw()
+                      gui.attributes("-topmost", True)
+                  if source is None:
+                      name = filedialog.askopenfilename(title="Seleziona il tuo Wind Waker USA", filetypes=[("GameCube", "*.ciso *.iso *.gcm"), ("Tutti i file", "*.*")])
+                      if not name:
+                          return
+                      source = Path(name)
+                  dest = a.out
+                  if dest is None:
+                      folder = filedialog.askdirectory(title="Cartella dove salvare ww_texpack.bin")
+                      if not folder:
+                          return
+                      dest = Path(folder) / "ww_texpack.bin"
+                  pack(source, dest)
+                  if gui:
+                      messagebox.showinfo("Completato", "Copia questo file nella cartella 3ds/ww3ds della SD:\n" + str(dest))
+              except (Exception, SystemExit) as exc:
+                  print("ERRORE:", exc, flush=True)
+                  if gui:
+                      messagebox.showerror("Errore", str(exc))
+                  raise SystemExit(1)
+              finally:
+                  if gui:
+                      gui.destroy()
+
+          if __name__ == "__main__":
+              main()
+          '@ | Set-Content -Encoding utf8 texture_builder.py
+      - name: Package standalone Windows EXE
+        working-directory: utilities/texture-converter
+        shell: pwsh
+        run: |
+          python -m pip install pyinstaller==6.11.1
+          python -m PyInstaller --noconfirm --clean --onefile --console --name WW3ds-Texture-Builder --paths third_party/switchwaker --add-binary "build/mktexpack.exe;." texture_builder.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\dist\WW3ds-Texture-Builder.exe --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WW3ds-Texture-Builder-Windows
+          path: utilities/texture-converter/dist/WW3ds-Texture-Builder.exe
+          if-no-files-found: error
